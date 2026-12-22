@@ -1,3 +1,3 @@
 [submodule "dwarfstack"]
 	path = dwarfstack
-	url = ../dwarfstack
+	url = https://github.com/ssbssa/dwarfstack.git
