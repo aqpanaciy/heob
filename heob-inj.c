@@ -2002,6 +2002,7 @@ static CODE_SEG(".text$5") DWORD WINAPI findLeakTypeThread( LPVOID arg )
   HANDLE startEvent = ltti->startEvent;
   HANDLE finishedEvent = ltti->finishedEvent;
 
+  SetEvent( finishedEvent );
   while( 1 )
   {
     WaitForSingleObject( startEvent,INFINITE );
@@ -2052,18 +2053,35 @@ static void findLeakType( leakType lt,
   HeapFree( rd->heap,0,mod_mem_a );
 }
 
-static void findLeakTypes( void )
+static void stopLeakThreads( int count,
+    leakTypeThreadInfo *ltti,HANDLE *finishedEvents )
 {
   GET_REMOTEDATA( rd );
 
-  if( !rd->splits ) return;
+  int i;
+  for( i=0; i<count; i++ )
+  {
+    ltti[i].lti = NULL;
+    SetEvent( ltti[i].startEvent );
+  }
+  if( count ) WaitForMultipleObjects( count,finishedEvents,TRUE,INFINITE );
+  for( i=0; i<count; i++ )
+  {
+    CloseHandle( ltti[i].startEvent );
+    CloseHandle( finishedEvents[i] );
+  }
+  if( ltti ) HeapFree( rd->heap,0,ltti );
+  if( finishedEvents ) HeapFree( rd->heap,0,finishedEvents );
+}
 
-  SetPriorityClass( GetCurrentProcess(),BELOW_NORMAL_PRIORITY_CLASS );
+static leakTypeThreadInfo *startLeakThreads( HANDLE **events )
+{
+  GET_REMOTEDATA( rd );
 
   leakTypeThreadInfo *ltti = NULL;
   HANDLE *finishedEvents = NULL;
   int processors = rd->processors;
-  if( processors>1 )
+  if( processors>1 && processors<=MAXIMUM_WAIT_OBJECTS )
   {
     ltti = HeapAlloc( rd->heap,0,processors*sizeof(leakTypeThreadInfo) );
     finishedEvents = HeapAlloc( rd->heap,0,processors*sizeof(HANDLE) );
@@ -2091,34 +2109,25 @@ static void findLeakTypes( void )
         }
         CloseHandle( thread );
       }
+      if( t ) WaitForMultipleObjects( t,finishedEvents,TRUE,INFINITE );
     }
     if( t<processors )
     {
-      int stopThreads = t;
-      if( stopThreads )
-      {
-        // stop threads that started successfully, so ltti can be safely freed
-        for( t=0; t<stopThreads; t++ )
-        {
-          ltti[t].lti = NULL;
-          SetEvent( ltti[t].startEvent );
-        }
-        WaitForMultipleObjects( stopThreads,finishedEvents,TRUE,INFINITE );
-
-        for( t=0; t<stopThreads; t++ )
-        {
-          CloseHandle( ltti[t].startEvent );
-          CloseHandle( ltti[t].finishedEvent );
-        }
-      }
-
-      if( ltti ) HeapFree( rd->heap,0,ltti );
+      stopLeakThreads( t,ltti,finishedEvents );
       ltti = NULL;
-      if( finishedEvents ) HeapFree( rd->heap,0,finishedEvents );
       finishedEvents = NULL;
     }
   }
 
+  *events = finishedEvents;
+  return( ltti );
+}
+
+static void findLeakTypes( leakTypeThreadInfo *ltti,HANDLE *finishedEvents )
+{
+  GET_REMOTEDATA( rd );
+
+  SetPriorityClass( GetCurrentProcess(),BELOW_NORMAL_PRIORITY_CLASS );
   findLeakType( LT_REACHABLE,ltti,finishedEvents );
   while( rd->mod_mem_a )
     findLeakType( LT_INDIRECTLY_REACHABLE,ltti,finishedEvents );
@@ -2146,9 +2155,6 @@ static void findLeakTypes( void )
     while( rd->mod_mem_a )
       findLeakType( lt,ltti,finishedEvents );
   }
-
-  if( ltti ) HeapFree( rd->heap,0,ltti );
-  if( finishedEvents ) HeapFree( rd->heap,0,finishedEvents );
 }
 
 // }}}
@@ -2231,6 +2237,12 @@ static VOID WINAPI new_ExitProcess( UINT c )
   modInfo *mi_a = NULL;
   writeModsFind( &mi_a,&mi_q );
 
+  // Wait for worker initialization before locking the allocation snapshot.
+  leakTypeThreadInfo *ltti = NULL;
+  HANDLE *finishedEvents = NULL;
+  if( rd->splits && rd->opt.leakDetails>1 )
+    ltti = startLeakThreads( &finishedEvents );
+
   EnterCriticalSection( &rd->csWrite );
 
   writeModsSend( mi_a,mi_q );
@@ -2246,8 +2258,8 @@ static VOID WINAPI new_ExitProcess( UINT c )
       EnterCriticalSection( &rd->splits[i].cs );
   }
 
-  if( rd->opt.leakDetails>1 )
-    findLeakTypes();
+  if( rd->splits && rd->opt.leakDetails>1 )
+    findLeakTypes( ltti,finishedEvents );
 
   // free modules {{{
   if( rd->freed_mod_q )
@@ -2286,6 +2298,8 @@ static VOID WINAPI new_ExitProcess( UINT c )
       LeaveCriticalSection( &rd->splits[i].cs );
   }
   LeaveCriticalSection( &rd->csWrite );
+
+  if( ltti ) stopLeakThreads( rd->processors,ltti,finishedEvents );
 
   exitWait( c,0 );
 }
